@@ -2,9 +2,13 @@ package kr.co.nuni.gildam.data.repository
 
 import android.net.Uri
 import android.os.Build
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
 import kr.co.nuni.gildam.data.elevation.ElevationAccumulator
 import kr.co.nuni.gildam.data.list.ActivityPlaceInfo
 import kr.co.nuni.gildam.data.local.dao.GildamDao
@@ -35,6 +39,7 @@ class GildamRepository @Inject constructor(
     private val localPhotoManager: LocalPhotoManager,
     private val regionResolver: RegionResolver
 ) {
+    private val maintenanceMutex = Mutex()
     fun observeAllActivities(): Flow<List<ActivityEntity>> = dao.observeAllActivities()
 
     fun observeActivityDetail(activityId: String): Flow<ActivityDetailBundle?> =
@@ -71,7 +76,7 @@ class GildamRepository @Inject constructor(
             ?: existing.endedAtEpochMs
             ?: System.currentTimeMillis()
         val backfilledLoss = existing.elevationLossMeters
-            ?: ElevationAccumulator.computeFromTrackPoints(points)?.second
+            ?: withContext(Dispatchers.Default) { ElevationAccumulator.computeFromTrackPoints(points)?.second }
         updateRecordingProgress(
             activityId = existing.id,
             status = ActivityStatus.COMPLETED,
@@ -410,7 +415,7 @@ class GildamRepository @Inject constructor(
      * - 기록 사이 200ms 쉬어 기기를 혹사하지 않습니다.
      * @return 이번에 새로 채운 기록 수
      */
-    suspend fun resolveMissingRegions(limit: Int = 8): Int {
+    suspend fun resolveMissingRegions(limit: Int = 8): Int = maintenanceMutex.withLock {
         val targets = dao.getActivitiesMissingRegion(limit)
         if (targets.isEmpty()) return 0
         var resolved = 0
@@ -426,12 +431,14 @@ class GildamRepository @Inject constructor(
      * 스키마 6 이전 기록(elevation_loss_m == null)의 저장된 경로 점 고도로 오르막·내리막을 한 번 계산해 채웁니다.
      * 고도 정보가 없어 계산할 수 없는 기록은 -1f 센티넬을 기록해 매번 다시 읽지 않게 합니다(화면에서는 음수·null을 '–' 처리).
      */
-    suspend fun backfillMissingElevationLoss(limit: Int = 10): Int {
+    suspend fun backfillMissingElevationLoss(limit: Int = 10): Int = maintenanceMutex.withLock {
         val targets = dao.getActivitiesMissingElevationLoss(limit)
         if (targets.isEmpty()) return 0
         for (activity in targets) {
             val points = dao.getTrackPoints(activity.id)
-            val computed = ElevationAccumulator.computeFromTrackPoints(points)
+            val computed = withContext(Dispatchers.Default) {
+                ElevationAccumulator.computeFromTrackPoints(points)
+            }
             val gain = if (activity.elevationGainMeters > 0f) activity.elevationGainMeters else (computed?.first ?: 0f)
             val loss = computed?.second ?: -1f
             dao.updateActivityElevationOnly(activity.id, gain, loss)

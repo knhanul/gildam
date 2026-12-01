@@ -188,20 +188,33 @@ class GildamViewModel @Inject constructor(
 
     /**
      * 목록 화면이 뜰 때 지역 이름과 출발·도착 지명을 뒤에서 채웁니다(UI 를 막지 않음).
-     * 한 번에 8건씩, 채울 기록이 남아 있으면 이어서 조용히 돕니다.
+     * 동기화 중이 아닐 때만, 한 번 진입에 최대 3배치씩만 처리해 과부하를 막고 CancellationException 을 보존합니다.
      */
     fun ensureRegionsResolved() {
         if (regionResolveJob?.isActive == true) return
+        if (syncStatusObserver.status.value == SyncUiStatus.SYNCING) return
         regionResolveJob = viewModelScope.launch {
-            while (true) {
-                val backfilled = runCatching { repository.backfillMissingElevationLoss(limit = 10) }.getOrDefault(0)
+            for (batch in 0 until 3) {
+                if (syncStatusObserver.status.value == SyncUiStatus.SYNCING) break
+                val backfilled = try {
+                    repository.backfillMissingElevationLoss(limit = 10)
+                } catch (e: kotlinx.coroutines.CancellationException) {
+                    throw e
+                } catch (t: Throwable) {
+                    android.util.Log.w("GildamViewModel", "elevation backfill failed", t)
+                    0
+                }
                 if (backfilled < 10) break
+                kotlinx.coroutines.delay(100L)
             }
-            while (true) {
+            for (batch in 0 until 3) {
+                if (syncStatusObserver.status.value == SyncUiStatus.SYNCING) break
                 val filled = try {
                     repository.resolveMissingRegions(limit = 8)
+                } catch (e: kotlinx.coroutines.CancellationException) {
+                    throw e
                 } catch (t: Throwable) {
-                    android.util.Log.w("GildamViewModel", "region fill failed")
+                    android.util.Log.w("GildamViewModel", "region fill failed", t)
                     0
                 }
                 if (filled < 8) break

@@ -3,6 +3,7 @@ package kr.co.nuni.gildam.data.diagnostics
 import android.app.ActivityManager
 import android.app.ApplicationExitInfo
 import android.content.Context
+import android.content.pm.ApplicationInfo
 import android.os.Build
 import android.util.Log
 import dagger.hilt.android.qualifiers.ApplicationContext
@@ -22,6 +23,10 @@ import javax.inject.Singleton
 class ExitLogStore @Inject constructor(@ApplicationContext private val context: Context) {
     private val dir: File get() = File(context.filesDir, DIR_NAME).apply { mkdirs() }
     private val lastSeenFile: File get() = File(dir, LAST_SEEN_FILE)
+
+    fun initDiagnostics() {
+        runCatching { RuntimeDiagnostics.init(dir) }
+    }
 
     fun installCrashHandler() {
         val previous = Thread.getDefaultUncaughtExceptionHandler()
@@ -55,7 +60,7 @@ class ExitLogStore @Inject constructor(@ApplicationContext private val context: 
     private fun writeSystemExit(info: ApplicationExitInfo) {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) return
         val kind = ExitKind.fromReasonCode(info.reason)
-        val body = if (info.reason == ApplicationExitInfo.REASON_ANR) {
+        val traceBody = if (info.reason == ApplicationExitInfo.REASON_ANR) {
             runCatching {
                 info.traceInputStream?.use { input ->
                     // 앞부분만 읽음 (메인 스레드 스택이 앞쪽에 있음)
@@ -66,6 +71,17 @@ class ExitLogStore @Inject constructor(@ApplicationContext private val context: 
                 }
             }.getOrNull().orEmpty()
         } else ""
+        val prevDiag = RuntimeDiagnostics.consumePreviousSnapshot()
+        val body = buildString {
+            if (traceBody.isNotBlank()) {
+                appendLine(traceBody)
+                appendLine()
+            }
+            if (prevDiag.isNotBlank()) {
+                appendLine("----- previous_session_diagnostics -----")
+                append(prevDiag)
+            }
+        }.take(AnrTraceTrimmer.MAX_CHARS)
         val headers = listOf(
             ExitLogFormat.KEY_TIME to info.timestamp.toString(),
             ExitLogFormat.KEY_KIND to kind.name,
@@ -76,7 +92,10 @@ class ExitLogStore @Inject constructor(@ApplicationContext private val context: 
             "pss_kb" to info.pss.toString(),
             "rss_kb" to info.rss.toString(),
             "process" to info.processName.orEmpty(),
-            "app_version" to appVersion()
+            "app_version" to appVersion(),
+            "build_info" to buildInfo(),
+            "android_version" to androidVersion(),
+            "device" to deviceInfo()
         )
         File(dir, ExitLogFormat.fileName(info.timestamp, kind, "-${info.pid}")).writeText(ExitLogFormat.encode(headers, body))
     }
@@ -84,22 +103,44 @@ class ExitLogStore @Inject constructor(@ApplicationContext private val context: 
     private fun writeCrash(thread: Thread, error: Throwable) {
         val now = System.currentTimeMillis()
         val stack = StringWriter().also { error.printStackTrace(PrintWriter(it)) }.toString()
+        val diag = RuntimeDiagnostics.formatCurrentSnapshot()
+        val body = buildString {
+            appendLine(stack.take(AnrTraceTrimmer.MAX_CHARS - 8192))
+            if (diag.isNotBlank()) {
+                appendLine()
+                appendLine("----- runtime_diagnostics -----")
+                append(diag)
+            }
+        }.take(AnrTraceTrimmer.MAX_CHARS)
         val headers = listOf(
             ExitLogFormat.KEY_TIME to now.toString(),
             ExitLogFormat.KEY_KIND to ExitKind.CRASH.name,
             ExitLogFormat.KEY_REASON to UNCAUGHT_REASON,
             ExitLogFormat.KEY_SUMMARY to CoordinateScrubber.scrub("${error.javaClass.name}: ${error.message.orEmpty()}").take(300),
             "thread" to thread.name,
-            "app_version" to appVersion()
+            "app_version" to appVersion(),
+            "build_info" to buildInfo(),
+            "android_version" to androidVersion(),
+            "device" to deviceInfo()
         )
         File(dir, ExitLogFormat.fileName(now, ExitKind.CRASH, "-uncaught"))
-            .writeText(ExitLogFormat.encode(headers, stack.take(AnrTraceTrimmer.MAX_CHARS)))
+            .writeText(ExitLogFormat.encode(headers, body))
         prune()
     }
 
     private fun prune() {
         val names = dir.list().orEmpty().toList()
         ExitLogRetention.filesToDelete(names).forEach { File(dir, it).delete() }
+        // 전체 로그 디렉토리 용량 상한(1MB) 유지
+        val txtFiles = dir.listFiles { f -> f.isFile && f.name.endsWith(".txt") }
+            ?.sortedBy { it.name }
+            .orEmpty()
+        var totalBytes = txtFiles.sumOf { it.length() }
+        for (file in txtFiles) {
+            if (totalBytes <= MAX_TOTAL_BYTES) break
+            totalBytes -= file.length()
+            file.delete()
+        }
     }
 
     private fun appVersion(): String = runCatching {
@@ -108,11 +149,22 @@ class ExitLogStore @Inject constructor(@ApplicationContext private val context: 
         "${pi.versionName} ($code)"
     }.getOrDefault("")
 
+    private fun buildInfo(): String {
+        val debuggable = (context.applicationInfo.flags and ApplicationInfo.FLAG_DEBUGGABLE) != 0
+        return "${Build.TYPE} debuggable=$debuggable"
+    }
+
+    private fun androidVersion(): String = "${Build.VERSION.RELEASE} (API ${Build.VERSION.SDK_INT})"
+
+    private fun deviceInfo(): String =
+        "${Build.MANUFACTURER} ${Build.MODEL} (${Build.SUPPORTED_ABIS.firstOrNull().orEmpty()})".trim()
+
     companion object {
         const val DIR_NAME = "crash"
         const val UNCAUGHT_REASON = "UNCAUGHT_EXCEPTION"
         private const val LAST_SEEN_FILE = "last_exit_timestamp"
         private const val MAX_SYSTEM_EXITS = 10
+        private const val MAX_TOTAL_BYTES = 1024L * 1024L
         private const val TAG = "ExitLogStore"
     }
 }

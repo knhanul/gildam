@@ -189,6 +189,15 @@ internal class LineSourceUpdater(
         pump()
     }
 
+    /** ON_STOP/ON_DESTROY 시 진행 중이거나 예약된 GeoJSON 생성·갱신 작업을 중단 */
+    fun cancelPending() {
+        generation++
+        wakeJob?.cancel()
+        wakeJob = null
+        buildJob?.cancel()
+        buildJob = null
+    }
+
     private fun pump() {
         if (buildJob?.isActive == true) return // 끝나면 다시 확인함
         val inputs = latest ?: return

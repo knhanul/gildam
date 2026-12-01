@@ -59,6 +59,9 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.LaunchedEffect
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.lifecycle.repeatOnLifecycle
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import androidx.compose.runtime.setValue
@@ -889,15 +892,18 @@ internal fun gaugeValue(metric: GaugeMetric, live: LiveRecordingState, clockNowM
     GaugeMetric.NONE -> ""
 }
 
-/** 1초마다 현재 시각을 담는 상태. [fixed] 가 있으면 그 값으로 고정합니다(테스트·미리보기). */
+/** 1초마다 현재 시각을 담는 상태. 화면이 보일 때(STARTED 이상)만 1초 주기로 갱신합니다. [fixed] 가 있으면 그 값으로 고정합니다(테스트·미리보기). */
 @Composable
 internal fun rememberClockTick(fixed: Long?): androidx.compose.runtime.State<Long> {
     if (fixed != null) return remember(fixed) { mutableStateOf(fixed) }
     val state = remember { mutableStateOf(System.currentTimeMillis()) }
-    LaunchedEffect(Unit) {
-        while (true) {
-            state.value = System.currentTimeMillis()
-            delay(1_000L)
+    val lifecycleOwner = LocalLifecycleOwner.current
+    LaunchedEffect(lifecycleOwner) {
+        lifecycleOwner.lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
+            while (true) {
+                state.value = System.currentTimeMillis()
+                delay(1_000L)
+            }
         }
     }
     return state

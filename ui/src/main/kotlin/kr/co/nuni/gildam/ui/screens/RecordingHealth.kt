@@ -26,6 +26,7 @@ import androidx.core.content.ContextCompat
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.lifecycle.repeatOnLifecycle
 import kotlinx.coroutines.delay
 
 /**
@@ -153,12 +154,7 @@ fun rememberRecordingHealth(periodMs: Long = 15_000L): State<List<RecordingIssue
     val context = LocalContext.current
     val lifecycle = LocalLifecycleOwner.current.lifecycle
     val refresh = { state.value = runCatching { checkRecordingHealth(context) }.getOrDefault(emptyList()) }
-    DisposableEffect(lifecycle) {
-        val obs = LifecycleEventObserver { _, e -> if (e == Lifecycle.Event.ON_RESUME) refresh() }
-        lifecycle.addObserver(obs)
-        onDispose { lifecycle.removeObserver(obs) }
-    }
-    DisposableEffect(context) {
+    DisposableEffect(lifecycle, context) {
         val receiver = object : BroadcastReceiver() {
             override fun onReceive(c: Context?, i: Intent?) = refresh()
         }
@@ -166,11 +162,41 @@ fun rememberRecordingHealth(periodMs: Long = 15_000L): State<List<RecordingIssue
             addAction(LocationManager.PROVIDERS_CHANGED_ACTION)
             addAction(PowerManager.ACTION_POWER_SAVE_MODE_CHANGED)
         }
-        ContextCompat.registerReceiver(context, receiver, filter, ContextCompat.RECEIVER_NOT_EXPORTED)
-        onDispose { runCatching { context.unregisterReceiver(receiver) } }
+        var registered = false
+        fun register() {
+            if (!registered) {
+                ContextCompat.registerReceiver(context, receiver, filter, ContextCompat.RECEIVER_NOT_EXPORTED)
+                registered = true
+            }
+        }
+        fun unregister() {
+            if (registered) {
+                runCatching { context.unregisterReceiver(receiver) }
+                registered = false
+            }
+        }
+        val obs = LifecycleEventObserver { _, e ->
+            when (e) {
+                Lifecycle.Event.ON_START -> register()
+                Lifecycle.Event.ON_RESUME -> refresh()
+                Lifecycle.Event.ON_STOP -> unregister()
+                else -> Unit
+            }
+        }
+        if (lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)) register()
+        lifecycle.addObserver(obs)
+        onDispose {
+            lifecycle.removeObserver(obs)
+            unregister()
+        }
     }
-    LaunchedEffect(periodMs) {
-        while (true) { refresh(); delay(periodMs) }
+    LaunchedEffect(lifecycle, periodMs) {
+        lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
+            while (true) {
+                refresh()
+                delay(periodMs)
+            }
+        }
     }
     return state
 }

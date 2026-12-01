@@ -34,7 +34,10 @@ import kotlinx.coroutines.withContext
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kr.co.nuni.gildam.auth.KeystoreTokenStore
+import kr.co.nuni.gildam.data.diagnostics.RuntimeDiagnostics
 import kr.co.nuni.gildam.data.elevation.ElevationAccumulator
 import kr.co.nuni.gildam.data.gpx.GpxExporter
 import kr.co.nuni.gildam.data.local.entity.TrackPointEntity
@@ -71,6 +74,11 @@ class LocationTrackingService : LifecycleService() {
 
     private var timerJob: Job? = null
     private var weatherJob: Job? = null
+    private var flushJob: Job? = null
+    private val dbMutex = Mutex()
+    private var locationUpdatesRegistered: Boolean = false
+    private var isStartingOrResuming: Boolean = false
+    private var isStopping: Boolean = false
 
     private var activeActivityId: String? = null
     private var transportType: TransportType = TransportType.WALK
@@ -154,17 +162,38 @@ class LocationTrackingService : LifecycleService() {
     }
 
     override fun onDestroy() {
+        removeLocationUpdatesIfNeeded()
+        timerJob?.cancel()
+        timerJob = null
+        weatherJob?.cancel()
+        weatherJob = null
+        flushJob?.cancel()
+        flushJob = null
         unregisterPressureSensor()
         sensorThread?.quitSafely()
         sensorThread = null
         sensorHandler = null
-        weatherJob?.cancel()
+        RuntimeDiagnostics.setLocationServiceState("DESTROYED")
         super.onDestroy()
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         super.onStartCommand(intent, flags, startId)
-        when (intent?.action) {
+        if (intent == null) {
+            // START_STICKY 로 OS가 서비스를 재시작한 경우: 진행 중인 RECORDING 만 복구하고 아니면 종료
+            if (activeActivityId == null && !isStartingOrResuming && !isStopping) {
+                lifecycleScope.launch {
+                    val active = repository.getActiveRecording()
+                    if (active != null && active.status == ActivityStatus.RECORDING) {
+                        resumeExistingTracking(active.id)
+                    } else {
+                        stopSelf()
+                    }
+                }
+            }
+            return START_STICKY
+        }
+        when (intent.action) {
             ACTION_START -> {
                 val typeName = intent.getStringExtra(EXTRA_TRANSPORT_TYPE) ?: TransportType.WALK.name
                 val title = intent.getStringExtra(EXTRA_TITLE) ?: getString(R.string.rec_default_title)
@@ -190,7 +219,8 @@ class LocationTrackingService : LifecycleService() {
 
     @SuppressLint("MissingPermission")
     private fun startTracking(type: TransportType, title: String) {
-        if (activeActivityId != null) return
+        if (activeActivityId != null || isStartingOrResuming || isStopping) return
+        isStartingOrResuming = true
         val now = System.currentTimeMillis()
         transportType = type
         isPaused = false
@@ -230,46 +260,42 @@ class LocationTrackingService : LifecycleService() {
         }
 
         lifecycleScope.launch {
-            val activity = repository.createNewRecording(
-                title = title,
-                transportType = type,
-                currentUserId = tokenStore.getNuniUserId()
-            )
-            activeActivityId = activity.id
-            val initialWeather = liveWeatherFetcher.recentCached()?.let { (w, atMs) ->
-                LiveWeatherState(weather = w, fetchedAtEpochMs = atMs)
-            } ?: LiveWeatherState()
-            recordingController.updateState {
-                LiveRecordingState(
-                    isRecording = true,
-                    isPaused = false,
-                    activeActivityId = activity.id,
-                    transportType = type,
-                    liveWeather = initialWeather
-                )
+            try {
+                val activity = dbMutex.withLock {
+                    repository.createNewRecording(
+                        title = title,
+                        transportType = type,
+                        currentUserId = tokenStore.getNuniUserId()
+                    )
+                }
+                activeActivityId = activity.id
+                val initialWeather = liveWeatherFetcher.recentCached()?.let { (w, atMs) ->
+                    LiveWeatherState(weather = w, fetchedAtEpochMs = atMs)
+                } ?: LiveWeatherState()
+                recordingController.updateState {
+                    LiveRecordingState(
+                        isRecording = true,
+                        isPaused = false,
+                        activeActivityId = activity.id,
+                        transportType = type,
+                        liveWeather = initialWeather
+                    )
+                }
+                registerPressureSensor()
+                requestLocationUpdatesIfNeeded()
+                RuntimeDiagnostics.setLocationServiceState("RECORDING")
+                startTimerLoop()
+                startWeatherLoop()
+            } finally {
+                isStartingOrResuming = false
             }
-            registerPressureSensor()
-            startTimerLoop()
-            startWeatherLoop()
         }
-
-        // 약 1초 주기 고정밀 위치 요청 (현실적 배터리·스케줄링 허용폭 800ms ~ 2500ms 설정)
-        val request = LocationRequest.Builder(Priority.PRIORITY_HIGH_ACCURACY, 1000L)
-            .setMinUpdateIntervalMillis(800L)
-            .setMaxUpdateDelayMillis(2500L)
-            .setWaitForAccurateLocation(false)
-            .build()
-
-        fusedLocationClient.requestLocationUpdates(
-            request,
-            locationCallback,
-            Looper.getMainLooper()
-        )
     }
 
     @SuppressLint("MissingPermission")
     private fun resumeExistingTracking(activityId: String) {
-        if (activeActivityId != null) return
+        if (activeActivityId != null || isStartingOrResuming || isStopping) return
+        isStartingOrResuming = true
         cancelAutoStopAlertNotification()
 
         val initialNotification = buildOngoingNotification(distanceKm = 0.0, elapsedSec = 0L, paused = false)
@@ -285,11 +311,12 @@ class LocationTrackingService : LifecycleService() {
         }
 
         lifecycleScope.launch {
-            val activity = repository.getActivityById(activityId) ?: run {
-                stopForeground(STOP_FOREGROUND_REMOVE)
-                stopSelf()
-                return@launch
-            }
+            try {
+                val activity = dbMutex.withLock { repository.getActivityById(activityId) } ?: run {
+                    stopForeground(STOP_FOREGROUND_REMOVE)
+                    stopSelf()
+                    return@launch
+                }
             val savedPoints = repository.getTrackPoints(activityId)
             val maxSeq = repository.getMaxTrackPointSeq(activityId)
             // 화면용 경로는 백그라운드에서 줄여 둠 (기록 id 를 정하기 전이라 그동안 들어온 위치는 무시됨)
@@ -381,32 +408,28 @@ class LocationTrackingService : LifecycleService() {
                     isGpsSignalWeak = false
                 )
             }
-            registerPressureSensor()
-            persistProgress(ActivityStatus.RECORDING)
-            updateNotification(force = true)
-            startTimerLoop()
-            startWeatherLoop()
+                registerPressureSensor()
+                requestLocationUpdatesIfNeeded()
+                RuntimeDiagnostics.setLocationServiceState("RECORDING")
+                dbMutex.withLock { persistProgress(ActivityStatus.RECORDING) }
+                updateNotification(force = true)
+                startTimerLoop()
+                startWeatherLoop()
+            } finally {
+                isStartingOrResuming = false
+            }
         }
-
-        val request = LocationRequest.Builder(Priority.PRIORITY_HIGH_ACCURACY, 1000L)
-            .setMinUpdateIntervalMillis(800L)
-            .setMaxUpdateDelayMillis(2500L)
-            .setWaitForAccurateLocation(false)
-            .build()
-
-        fusedLocationClient.requestLocationUpdates(
-            request,
-            locationCallback,
-            Looper.getMainLooper()
-        )
     }
 
     private fun pauseTracking() {
-        if (isPaused || activeActivityId == null) return
+        if (isPaused || activeActivityId == null || isStopping) return
         isPaused = true
         currentlyMoving = false
         pauseStartedAtMs = System.currentTimeMillis()
         markNextPointAsPauseBoundary = true
+        // 일시정지 중에는 불필요한 1초 고정밀 GPS 폴링을 중단해 배터리·CPU 소모를 줄임
+        removeLocationUpdatesIfNeeded()
+        RuntimeDiagnostics.setLocationServiceState("PAUSED")
         unregisterPressureSensor()
         synchronized(elevationLock) {
             // resetSegment 가 남은 오르막·내리막을 마무리한 뒤 필터를 비움
@@ -416,15 +439,17 @@ class LocationTrackingService : LifecycleService() {
         }
 
         lifecycleScope.launch {
-            flushPointBufferToRoom()
-            persistProgress(ActivityStatus.PAUSED)
+            dbMutex.withLock {
+                flushPointBufferToRoom()
+                persistProgress(ActivityStatus.PAUSED)
+            }
         }
         recordingController.updateState { it.copy(isPaused = true, currentSpeedMps = 0f) }
         updateNotification(force = true)
     }
 
     private fun resumeTracking() {
-        if (!isPaused || activeActivityId == null) return
+        if (!isPaused || activeActivityId == null || isStopping) return
         val now = System.currentTimeMillis()
         isPaused = false
         currentlyMoving = false
@@ -438,6 +463,8 @@ class LocationTrackingService : LifecycleService() {
         lastMovementAtMs = now
         synchronized(elevationLock) { elevationAccumulator.resetSegment() }
         registerPressureSensor()
+        requestLocationUpdatesIfNeeded()
+        RuntimeDiagnostics.setLocationServiceState("RECORDING")
         recordingController.updateState { it.copy(isPaused = false) }
         updateNotification(force = true)
     }
@@ -454,63 +481,74 @@ class LocationTrackingService : LifecycleService() {
     }
 
     private fun stopTracking(reason: StopReason = StopReason.MANUAL) {
+        if (isStopping) return
         val finishingId = activeActivityId ?: run {
             stopSelf()
             return
         }
-        fusedLocationClient.removeLocationUpdates(locationCallback)
+        isStopping = true
+        RuntimeDiagnostics.setLocationServiceState("STOPPING")
+        removeLocationUpdatesIfNeeded()
         unregisterPressureSensor()
         timerJob?.cancel()
+        timerJob = null
         weatherJob?.cancel()
+        weatherJob = null
         cancelAutoStopAlertNotification()
 
         lifecycleScope.launch {
-            if (reason == StopReason.IDLE) {
-                val cutoffMs = lastMovementAtMs + AutoStopPolicy.LAST_MOVEMENT_TAIL_MS
-                synchronized(pendingRoomBuffer) {
-                    pendingRoomBuffer.removeAll { it.recordedAtEpochMs > cutoffMs }
+            try {
+                dbMutex.withLock {
+                    if (reason == StopReason.IDLE) {
+                        val cutoffMs = lastMovementAtMs + AutoStopPolicy.LAST_MOVEMENT_TAIL_MS
+                        synchronized(pendingRoomBuffer) {
+                            pendingRoomBuffer.removeAll { it.recordedAtEpochMs > cutoffMs }
+                        }
+                        flushPointBufferToRoom()
+                        repository.deleteTrackPointsAfter(finishingId, cutoffMs)
+                        val remainingPoints = repository.getTrackPoints(finishingId)
+                        val stats = StopTruncation.truncateForIdleStop(
+                            points = remainingPoints,
+                            startedAtMs = startTimestampMs,
+                            accumulatedPauseMs = accumulatedPauseMs + accumulatedGapMs,
+                            lastMovementAtMs = lastMovementAtMs
+                        )
+                        totalDistanceMeters = stats.distanceMeters
+                        movingDurationMs = stats.movingDurationMs
+                        maxSpeedMps = stats.maxSpeedMps
+                        elevationGainMeters = stats.elevationGainMeters
+                        elevationLossMeters = stats.elevationLossMeters ?: elevationLossMeters
+                        repository.updateRecordingProgress(
+                            activityId = finishingId,
+                            status = ActivityStatus.COMPLETED,
+                            totalDurationMs = stats.totalDurationMs,
+                            movingDurationMs = stats.movingDurationMs,
+                            distanceMeters = stats.distanceMeters,
+                            avgSpeedMps = stats.avgSpeedMps,
+                            movingAvgSpeedMps = stats.movingAvgSpeedMps,
+                            maxSpeedMps = stats.maxSpeedMps,
+                            elevationGainMeters = elevationGainMeters,
+                            elevationLossMeters = elevationLossMeters,
+                            endedAtEpochMs = stats.endedAtEpochMs
+                        )
+                    } else {
+                        synchronized(elevationLock) {
+                            elevationAccumulator.finish()
+                            elevationGainMeters = elevationAccumulator.gainM
+                            elevationLossMeters = elevationAccumulator.lossM
+                        }
+                        flushPointBufferToRoom()
+                        persistProgress(ActivityStatus.COMPLETED)
+                    }
                 }
-                flushPointBufferToRoom()
-                repository.deleteTrackPointsAfter(finishingId, cutoffMs)
-                val remainingPoints = repository.getTrackPoints(finishingId)
-                val stats = StopTruncation.truncateForIdleStop(
-                    points = remainingPoints,
-                    startedAtMs = startTimestampMs,
-                    accumulatedPauseMs = accumulatedPauseMs + accumulatedGapMs,
-                    lastMovementAtMs = lastMovementAtMs
-                )
-                totalDistanceMeters = stats.distanceMeters
-                movingDurationMs = stats.movingDurationMs
-                maxSpeedMps = stats.maxSpeedMps
-                elevationGainMeters = stats.elevationGainMeters
-                elevationLossMeters = stats.elevationLossMeters ?: elevationLossMeters
-                repository.updateRecordingProgress(
-                    activityId = finishingId,
-                    status = ActivityStatus.COMPLETED,
-                    totalDurationMs = stats.totalDurationMs,
-                    movingDurationMs = stats.movingDurationMs,
-                    distanceMeters = stats.distanceMeters,
-                    avgSpeedMps = stats.avgSpeedMps,
-                    movingAvgSpeedMps = stats.movingAvgSpeedMps,
-                    maxSpeedMps = stats.maxSpeedMps,
-                    elevationGainMeters = elevationGainMeters,
-                    elevationLossMeters = elevationLossMeters,
-                    endedAtEpochMs = stats.endedAtEpochMs
-                )
-            } else {
-                synchronized(elevationLock) {
-                    elevationAccumulator.finish()
-                    elevationGainMeters = elevationAccumulator.gainM
-                    elevationLossMeters = elevationAccumulator.lossM
-                }
-                flushPointBufferToRoom()
-                persistProgress(ActivityStatus.COMPLETED)
+                activeActivityId = null
+                recordingController.finishState()
+                runCatching { repository.resolveActivityPlaces(finishingId) }
+            } finally {
+                isStopping = false
+                stopForeground(STOP_FOREGROUND_REMOVE)
+                stopSelf()
             }
-            activeActivityId = null
-            recordingController.finishState()
-            runCatching { repository.resolveActivityPlaces(finishingId) }
-            stopForeground(STOP_FOREGROUND_REMOVE)
-            stopSelf()
         }
     }
 
@@ -605,13 +643,16 @@ class LocationTrackingService : LifecycleService() {
         )
         markNextPointAsPauseBoundary = false
 
-        synchronized(pendingRoomBuffer) {
+        val shouldFlush = synchronized(pendingRoomBuffer) {
             pendingRoomBuffer.add(entity)
+            pendingRoomBuffer.size >= 5
         }
-        if (pendingRoomBuffer.size >= 5) {
-            lifecycleScope.launch {
-                flushPointBufferToRoom()
-                persistProgress(ActivityStatus.RECORDING)
+        if (shouldFlush && flushJob?.isActive != true) {
+            flushJob = lifecycleScope.launch {
+                dbMutex.withLock {
+                    flushPointBufferToRoom()
+                    persistProgress(ActivityStatus.RECORDING)
+                }
             }
         }
 
@@ -704,6 +745,32 @@ class LocationTrackingService : LifecycleService() {
     }
 
     /** 기압 센서 등록 (전용 백그라운드 HandlerThread, SENSOR_DELAY_NORMAL). 센서가 없는 기기는 조용히 건너뜀. */
+    @SuppressLint("MissingPermission")
+    private fun requestLocationUpdatesIfNeeded() {
+        if (locationUpdatesRegistered) return
+        // 약 1초 주기 고정밀 위치 요청 (현실적 배터리·스케줄링 허용폭 800ms ~ 2500ms 설정)
+        val request = LocationRequest.Builder(Priority.PRIORITY_HIGH_ACCURACY, 1000L)
+            .setMinUpdateIntervalMillis(800L)
+            .setMaxUpdateDelayMillis(2500L)
+            .setWaitForAccurateLocation(false)
+            .build()
+
+        fusedLocationClient.requestLocationUpdates(
+            request,
+            locationCallback,
+            Looper.getMainLooper()
+        )
+        locationUpdatesRegistered = true
+        RuntimeDiagnostics.setGpsCallbackState(true)
+    }
+
+    private fun removeLocationUpdatesIfNeeded() {
+        if (!locationUpdatesRegistered) return
+        fusedLocationClient.removeLocationUpdates(locationCallback)
+        locationUpdatesRegistered = false
+        RuntimeDiagnostics.setGpsCallbackState(false)
+    }
+
     private fun registerPressureSensor() {
         val mgr = sensorManager ?: return
         val sensor = pressureSensor ?: return

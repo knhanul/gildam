@@ -8,10 +8,10 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
-import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.compose.ui.platform.LocalContext
 import androidx.hilt.navigation.compose.hiltViewModel
 import androidx.navigation.compose.NavHost
@@ -64,13 +64,13 @@ fun GildamAppRoot(
     courseViewModel: CourseViewModel = hiltViewModel(),
     appearanceViewModel: AppearanceViewModel = hiltViewModel()
 ) {
-    val palette by appearanceViewModel.palette.collectAsState()
-    val darkMode by appearanceViewModel.darkMode.collectAsState()
-    val recordMapMode by appearanceViewModel.recordMapMode.collectAsState()
-    val gaugeSelections by appearanceViewModel.gaugeSelections.collectAsState()
-    val gaugeLayouts by appearanceViewModel.gaugeLayouts.collectAsState()
-    val recordGroupMode by appearanceViewModel.recordGroupMode.collectAsState()
-    val hideShortRecords by appearanceViewModel.hideShortRecords.collectAsState()
+    val palette by appearanceViewModel.palette.collectAsStateWithLifecycle()
+    val darkMode by appearanceViewModel.darkMode.collectAsStateWithLifecycle()
+    val recordMapMode by appearanceViewModel.recordMapMode.collectAsStateWithLifecycle()
+    val gaugeSelections by appearanceViewModel.gaugeSelections.collectAsStateWithLifecycle()
+    val gaugeLayouts by appearanceViewModel.gaugeLayouts.collectAsStateWithLifecycle()
+    val recordGroupMode by appearanceViewModel.recordGroupMode.collectAsStateWithLifecycle()
+    val hideShortRecords by appearanceViewModel.hideShortRecords.collectAsStateWithLifecycle()
     val systemDark = androidx.compose.foundation.isSystemInDarkTheme()
     val isDark = when (darkMode) {
         kr.co.nuni.gildam.ui.theme.DarkModePref.SYSTEM -> systemDark
@@ -100,21 +100,21 @@ fun GildamAppRoot(
         }
     }
 
-    val liveState by viewModel.liveRecordingState.collectAsState()
-    val sessionState by viewModel.authSessionState.collectAsState()
-    val activities by viewModel.filteredActivities.collectAsState()
-    val selectedTransportFilter by viewModel.selectedTransportFilter.collectAsState()
-    val searchQuery by viewModel.searchQuery.collectAsState()
-    val selectedTransportForNew by viewModel.selectedTransportForNewRecording.collectAsState()
-    val keepScreenOn by viewModel.keepScreenOn.collectAsState()
-    val maxDurationMs by viewModel.maxDurationMs.collectAsState()
-    val idleLimitMs by viewModel.idleLimitMs.collectAsState()
-    val graceMs by viewModel.graceMs.collectAsState()
-    val unfinishedRecording by viewModel.unfinishedRecording.collectAsState()
-    val thumbnailCacheBytes by viewModel.thumbnailCacheSizeBytes.collectAsState()
-    val activityRegions by viewModel.regions.collectAsState()
-    val activityPlaces by viewModel.places.collectAsState()
-    val startWeather by viewModel.startWeather.collectAsState()
+    val liveState by viewModel.liveRecordingState.collectAsStateWithLifecycle()
+    val sessionState by viewModel.authSessionState.collectAsStateWithLifecycle()
+    val activities by viewModel.filteredActivities.collectAsStateWithLifecycle()
+    val selectedTransportFilter by viewModel.selectedTransportFilter.collectAsStateWithLifecycle()
+    val searchQuery by viewModel.searchQuery.collectAsStateWithLifecycle()
+    val selectedTransportForNew by viewModel.selectedTransportForNewRecording.collectAsStateWithLifecycle()
+    val keepScreenOn by viewModel.keepScreenOn.collectAsStateWithLifecycle()
+    val maxDurationMs by viewModel.maxDurationMs.collectAsStateWithLifecycle()
+    val idleLimitMs by viewModel.idleLimitMs.collectAsStateWithLifecycle()
+    val graceMs by viewModel.graceMs.collectAsStateWithLifecycle()
+    val unfinishedRecording by viewModel.unfinishedRecording.collectAsStateWithLifecycle()
+    val thumbnailCacheBytes by viewModel.thumbnailCacheSizeBytes.collectAsStateWithLifecycle()
+    val activityRegions by viewModel.regions.collectAsStateWithLifecycle()
+    val activityPlaces by viewModel.places.collectAsStateWithLifecycle()
+    val startWeather by viewModel.startWeather.collectAsStateWithLifecycle()
 
     LaunchedEffect(liveState.isRecording, sessionState.isLoggedIn) {
         if (!liveState.isRecording) viewModel.refreshStartWeather()
@@ -142,6 +142,12 @@ fun GildamAppRoot(
 
     val backStackEntry by navController.currentBackStackEntryAsState()
     val destination = backStackEntry?.destination
+    LaunchedEffect(destination?.route) {
+        destination?.route?.let { raw ->
+            val shortName = raw.substringAfterLast('.').substringBefore('/').substringBefore('?')
+            kr.co.nuni.gildam.data.diagnostics.RuntimeDiagnostics.setActiveScreen(shortName)
+        }
+    }
     val currentTab = when {
         destination == null -> GildamTab.RECORD
         destination.hasRoute<LiveRecordingRoute>() -> GildamTab.RECORD
@@ -152,7 +158,7 @@ fun GildamAppRoot(
         else -> null
     }
     // 기록 중(일시정지 포함)·상세·내보내기·온보딩 등 탭 이외 화면에서는 숨김
-    val followUi by courseViewModel.follow.collectAsState()
+    val followUi by courseViewModel.follow.collectAsStateWithLifecycle()
     val showBottomBar = currentTab != null && !liveState.isRecording
 
     val selectTab: (GildamTab) -> Unit = { tab ->
@@ -230,8 +236,8 @@ fun GildamAppRoot(
             composable<GpxCompareRoute> { entry ->
                 val route: GpxCompareRoute = entry.toRoute()
                 val compareViewModel: GpxCompareViewModel = hiltViewModel()
-                val entries by compareViewModel.entries.collectAsState()
-                val loading by compareViewModel.loading.collectAsState()
+                val entries by compareViewModel.entries.collectAsStateWithLifecycle()
+                val loading by compareViewModel.loading.collectAsStateWithLifecycle()
                 LaunchedEffect(route.courseIds) {
                     compareViewModel.preloadCourses(context, route.ids())
                 }
@@ -250,8 +256,8 @@ fun GildamAppRoot(
             }
 
             composable<CoursesRoute> {
-                val courseList by courseViewModel.courseList.collectAsState()
-                val importing by courseViewModel.importing.collectAsState()
+                val courseList by courseViewModel.courseList.collectAsStateWithLifecycle()
+                val importing by courseViewModel.importing.collectAsStateWithLifecycle()
                 val pickCourses = rememberLauncherForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { uris ->
                     courseViewModel.import(uris)
                 }
@@ -271,10 +277,10 @@ fun GildamAppRoot(
 
             composable<CourseDetailRoute> { entry ->
                 val route: CourseDetailRoute = entry.toRoute()
-                val detail by remember(route.courseId) { courseViewModel.observeDetail(route.courseId) }.collectAsState(initial = null)
+                val detail by remember(route.courseId) { courseViewModel.observeDetail(route.courseId) }.collectAsStateWithLifecycle(initialValue = null)
                 val suggestedActivity by remember(route.courseId) {
                     courseViewModel.suggestedFollowActivity(route.courseId)
-                }.collectAsState(initial = TransportType.WALK)
+                }.collectAsStateWithLifecycle(initialValue = TransportType.WALK)
                 CourseDetailScreen(
                     detail = detail,
                     onNavigateBack = { navController.popBackStack() },
@@ -321,9 +327,9 @@ fun GildamAppRoot(
                 val route: ActivityDetailRoute = backStackEntry.toRoute()
                 val detailWithTrack by remember(route.activityId) {
                     viewModel.observeActivityDetailWithTrack(route.activityId)
-                }.collectAsState(initial = null to emptyList())
+                }.collectAsStateWithLifecycle(initialValue = null to emptyList())
                 val (detailBundle, trackPoints) = detailWithTrack
-                val recordPhotos by viewModel.recordPhotos.collectAsState()
+                val recordPhotos by viewModel.recordPhotos.collectAsStateWithLifecycle()
 
                 ActivityDetailScreen(
                     bundle = detailBundle,
@@ -346,7 +352,7 @@ fun GildamAppRoot(
             composable<SafeShareExportRoute> { backStackEntry ->
                 val route: SafeShareExportRoute = backStackEntry.toRoute()
                 val loadedPoints by remember(route.activityId) { viewModel.observeTrackPoints(route.activityId) }
-                    .collectAsState(initial = null)
+                    .collectAsStateWithLifecycle(initialValue = null)
 
                 SafeShareExportScreen(
                     trackPoints = loadedPoints.orEmpty(),
@@ -376,10 +382,10 @@ fun GildamAppRoot(
             }
 
             composable<SettingsRoute> {
-                val serverTrackCount by viewModel.serverTrackCount.collectAsState()
-                val nickname by viewModel.nickname.collectAsState()
-                val syncStatus by viewModel.syncStatus.collectAsState()
-                val lastSyncSuccessAtMs by viewModel.lastSyncSuccessAtMs.collectAsState()
+                val serverTrackCount by viewModel.serverTrackCount.collectAsStateWithLifecycle()
+                val nickname by viewModel.nickname.collectAsStateWithLifecycle()
+                val syncStatus by viewModel.syncStatus.collectAsStateWithLifecycle()
+                val lastSyncSuccessAtMs by viewModel.lastSyncSuccessAtMs.collectAsStateWithLifecycle()
                 LaunchedEffect(sessionState.isLoggedIn) { viewModel.refreshServerAccount() }
                 LaunchedEffect(Unit) { viewModel.warmUpKakaoLogin() }
                 SettingsScreen(
@@ -416,7 +422,7 @@ fun GildamAppRoot(
 
             composable<AppExitLogRoute> {
                 val exitLogViewModel: ExitLogViewModel = hiltViewModel()
-                val exitEntries by exitLogViewModel.entries.collectAsState()
+                val exitEntries by exitLogViewModel.entries.collectAsStateWithLifecycle()
                 AppExitLogScreen(entries = exitEntries, onNavigateBack = { navController.popBackStack() })
             }
 

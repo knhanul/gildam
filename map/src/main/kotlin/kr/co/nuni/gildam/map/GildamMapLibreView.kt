@@ -226,7 +226,7 @@ fun GildamMapLibreView(
     val photoMarkersNow = androidx.compose.runtime.rememberUpdatedState(photoMarkers)
     val photoTapCallback = androidx.compose.runtime.rememberUpdatedState(onPhotoMarkerTap)
     val bearingCallback = androidx.compose.runtime.rememberUpdatedState(onMapBearingChanged)
-    val camState = remember { object { var initialized = false; var lastFit: GeoBounds? = null; var lastFitMs = 0L; var lastFollowMs = 0L; var listener = false; var lastMode: MapCameraMode? = null; var lastKey = 0; var overviewBearing: Double? = null; var overviewOriented: Double? = null; var bestBearingKey: Any? = null; var bestBearing = 0.0 } }
+    val camState = remember { object { var initialized = false; var lastFit: GeoBounds? = null; var lastFitMs = 0L; var lastFollowMs = 0L; var listener = false; var lastMode: MapCameraMode? = null; var lastKey = 0; var overviewBearing: Double? = null; var overviewOriented: Double? = null; var bestBearingKey: Any? = null; var bestBearing = 0.0; var layoutListener: android.view.View.OnLayoutChangeListener? = null } }
     val gestureCallback = androidx.compose.runtime.rememberUpdatedState(onUserGesture)
 
     DisposableEffect(lifecycleOwner, mapView) {
@@ -237,22 +237,29 @@ fun GildamMapLibreView(
                     mapView.onStart()
                     gate.started = true
                     mapStarted.value = true
+                    kr.co.nuni.gildam.data.diagnostics.RuntimeDiagnostics.setMapState("STARTED")
                     // 멈춰 있는 동안 건너뛴 선 갱신을 다시 반영
                     lineUpdater.invalidate()
                 }
                 Lifecycle.Event.ON_RESUME -> mapView.onResume()
                 Lifecycle.Event.ON_PAUSE -> mapView.onPause()
                 Lifecycle.Event.ON_STOP -> {
-                    // 화면 꺼짐·백그라운드: 먼저 소스 갱신을 막고 렌더링을 멈춤
+                    // 화면 꺼짐·백그라운드: 먼저 소스 갱신·GeoJSON 생성을 막고 렌더링을 멈춤
                     gate.started = false
                     mapStarted.value = false
+                    lineUpdater.cancelPending()
+                    kr.co.nuni.gildam.data.diagnostics.RuntimeDiagnostics.setMapState("STOPPED")
                     mapView.onStop()
                 }
                 Lifecycle.Event.ON_DESTROY -> {
                     gate.started = false
                     gate.destroyed = true
                     mapStarted.value = false
+                    lineUpdater.cancelPending()
+                    camState.layoutListener?.let { mapView.removeOnLayoutChangeListener(it); camState.layoutListener = null }
+                    kr.co.nuni.gildam.data.diagnostics.RuntimeDiagnostics.setMapState("DESTROYED")
                     mapView.onDestroy()
+                    mapHolder.value = null
                 }
                 else -> Unit
             }
@@ -266,6 +273,9 @@ fun GildamMapLibreView(
                 gate.started = false
                 gate.destroyed = true
                 mapStarted.value = false
+                lineUpdater.cancelPending()
+                camState.layoutListener?.let { mapView.removeOnLayoutChangeListener(it); camState.layoutListener = null }
+                kr.co.nuni.gildam.data.diagnostics.RuntimeDiagnostics.setMapState("DISPOSED")
                 runCatching {
                     if (state.isAtLeast(Lifecycle.State.RESUMED)) mapView.onPause()
                     if (state.isAtLeast(Lifecycle.State.STARTED)) mapView.onStop()
@@ -353,15 +363,28 @@ fun GildamMapLibreView(
                                     val e = MapCameraPlanner.expand(raw)
                                     val bb = org.maplibre.android.geometry.LatLngBounds.from(e.maxLat, e.maxLon, e.minLat, e.minLon)
                                     val fit = Runnable {
+                                        if (!gate.canTouchMap) return@Runnable
                                         runCatching { map.moveCamera(org.maplibre.android.camera.CameraUpdateFactory.newLatLngBounds(bb, 48)) }
                                     }
                                     // 아직 크기가 0이면 맞춤이 실패하므로 배치가 끝난 뒤에 맞춤
                                     if (view.width > 0 && view.height > 0) view.post(fit)
-                                    else view.addOnLayoutChangeListener(object : android.view.View.OnLayoutChangeListener {
-                                        override fun onLayoutChange(v: android.view.View, l: Int, t: Int, r: Int, b: Int, ol: Int, ot: Int, or: Int, ob: Int) {
-                                            if (r - l > 0 && b - t > 0) { v.removeOnLayoutChangeListener(this); v.post(fit) }
+                                    else {
+                                        camState.layoutListener?.let { view.removeOnLayoutChangeListener(it) }
+                                        val listener = object : android.view.View.OnLayoutChangeListener {
+                                            override fun onLayoutChange(v: android.view.View, l: Int, t: Int, r: Int, b: Int, ol: Int, ot: Int, or: Int, ob: Int) {
+                                                if (gate.destroyed) {
+                                                    v.removeOnLayoutChangeListener(this)
+                                                    camState.layoutListener = null
+                                                } else if (r - l > 0 && b - t > 0) {
+                                                    v.removeOnLayoutChangeListener(this)
+                                                    camState.layoutListener = null
+                                                    if (gate.canTouchMap) v.post(fit)
+                                                }
+                                            }
                                         }
-                                    })
+                                        camState.layoutListener = listener
+                                        view.addOnLayoutChangeListener(listener)
+                                    }
                                 }
                             } else {
                                 map.cameraPosition = CameraPosition.Builder()
@@ -403,6 +426,7 @@ fun GildamMapLibreView(
                                 val pad = MapCameraPlanner.overviewPadding(view.width, view.height, overlayTopPx, overlayBottomPx, view.resources.displayMetrics.density, startTop)
                                 val cam = OverviewBearingPlanner.fitRotated(pts, bearingNow, view.width, view.height, pad, view.resources.displayMetrics.density)
                                 if (cam != null) view.post {
+                                    if (!gate.canTouchMap) return@post
                                     runCatching {
                                         val pos = CameraPosition.Builder()
                                             .target(LatLng(cam.latitude, cam.longitude))
@@ -516,12 +540,15 @@ fun GildamMapLibreView(
                     if (action == StyleAction.LOAD) {
                         loadedStyleKey[0] = styleUrl
                         map.setStyle(buildKoreanStyle(view.context, styleUrl)) { style ->
-                            if (gate.destroyed) return@setStyle
+                            if (!gate.canTouchMap) return@setStyle
                             applyKoreanLabelsAtRuntime(style)
                             if (style.getLayer(ROUTE_LAYER_ID) == null) runCatching { addGildamLayers(style) }
                         }
                     } else if (action == StyleAction.ADD_LAYERS && existingStyle != null) {
-                        runCatching { addGildamLayers(existingStyle) }
+                        runCatching {
+                            applyKoreanLabelsAtRuntime(existingStyle)
+                            addGildamLayers(existingStyle)
+                        }
                     } else if (action == StyleAction.UPDATE && existingStyle != null) {
                         if (appliedRouteOpacity[0] != routeOpacity) {
                             appliedRouteOpacity[0] = routeOpacity

@@ -63,6 +63,7 @@ import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
@@ -193,7 +194,7 @@ fun CourseListScreen(
         }
     }
     if (showRecordPicker && recordChoices != null) {
-        val choices by remember { recordChoices() }.collectAsState(initial = null)
+        val choices by remember { recordChoices() }.collectAsStateWithLifecycle(initialValue = null)
         var pickedCsv by rememberSaveable { mutableStateOf("") }
         val picked = remember(pickedCsv) { pickedCsv.split(',').filter { it.isNotEmpty() }.toSet() }
         ModalBottomSheet(

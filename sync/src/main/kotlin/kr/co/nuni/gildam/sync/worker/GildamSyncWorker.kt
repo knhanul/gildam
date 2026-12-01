@@ -12,8 +12,10 @@ import androidx.work.WorkManager
 import androidx.work.WorkerParameters
 import dagger.assisted.Assisted
 import dagger.assisted.AssistedInject
+import kotlinx.coroutines.CancellationException
 import kotlinx.serialization.json.Json
 import kr.co.nuni.gildam.auth.KeystoreTokenStore
+import kr.co.nuni.gildam.data.diagnostics.RuntimeDiagnostics
 import kr.co.nuni.gildam.data.local.dao.GildamDao
 import kr.co.nuni.gildam.data.model.SyncState
 import kr.co.nuni.gildam.sync.SyncCursorStore
@@ -47,20 +49,31 @@ class GildamSyncWorker @AssistedInject constructor(
 
     override suspend fun doWork(): Result {
         if (tokenStore.getAccessToken().isNullOrBlank()) return Result.success() // 비로그인: 로컬 전용
+        RuntimeDiagnostics.setSyncState("RUNNING")
         return try {
             val me = api.getMe().also { check401(it.code()) }
-            if (!me.isSuccessful) return Result.retry()
+            if (!me.isSuccessful) {
+                RuntimeDiagnostics.setSyncState("RETRY_HTTP_${me.code()}")
+                return Result.retry()
+            }
             val sub = me.body()!!.sub
             pull(sub)
             push(sub)
             cursorStore.markSyncSuccess()
+            RuntimeDiagnostics.setSyncState("SUCCESS")
             Result.success()
+        } catch (e: CancellationException) {
+            RuntimeDiagnostics.setSyncState("CANCELLED")
+            throw e
         } catch (e: AuthRequired) {
             tokenStore.markReauthRequired()
+            RuntimeDiagnostics.setSyncState("AUTH_REQUIRED")
             Result.failure()
         } catch (e: IOException) {
+            RuntimeDiagnostics.setSyncState("RETRY_IO")
             Result.retry()
         } catch (e: Exception) {
+            RuntimeDiagnostics.setSyncState("RETRY_ERR")
             Result.retry()
         }
     }
@@ -79,9 +92,11 @@ class GildamSyncWorker @AssistedInject constructor(
                 val id = item.id ?: continue
                 applyRemote(id, item, sub)
             }
-            since = page.cursor
+            val nextCursor = page.cursor
+            val cursorAdvanced = nextCursor != since
+            since = nextCursor
             cursorStore.set(sub, since)
-            if (!page.hasMore) break
+            if (!page.hasMore || !cursorAdvanced) break
         }
     }
 
